@@ -94,6 +94,77 @@ export class PartnerService {
     };
   }
 
+  async getPartnerBusinesses(id: string, pageQuery?: string, limitQuery?: string) {
+    const partnerId = Number(id);
+    if (!Number.isInteger(partnerId) || partnerId < 1) {
+      throw new NotFoundException("파트너 정보를 찾을 수 없습니다.");
+    }
+    const partner = await this.fetchPartnerDetail(partnerId);
+    if (!partner) {
+      throw new NotFoundException("파트너 정보를 찾을 수 없습니다.");
+    }
+    const page = Math.max(Number(pageQuery || 1), 1);
+    const limit = Math.min(Math.max(Number(limitQuery || 10), 1), 100);
+    const offset = (page - 1) * limit;
+
+    const env = getEnv();
+    const query = `
+      SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
+        'id', result.id,
+        'name', result.name,
+        'status', result.status,
+        'customer', result.customer,
+        'product', result.product,
+        'issued', result.issued,
+        'expired', result.expired,
+        'manager', result.manager
+      )), JSON_ARRAY()) AS payload
+      FROM (
+        SELECT b.id, b.name, b.status, c.name AS customer,
+          CONCAT_WS(' ', p.name, IF(p.version IS NULL, NULL, CONCAT('(v', p.version, ')'))) AS product,
+          b.issued, b.expired, u.USERNAME AS manager
+        FROM business b
+        INNER JOIN ${env.DB_DATABASE_USER}.USER_ATTRIBUTE ua_type
+          ON ua_type.USER_ID = b.manager_id AND ua_type.NAME = 'type' AND ua_type.VALUE = 'partner'
+        INNER JOIN ${env.DB_DATABASE_USER}.USER_ATTRIBUTE ua_company
+          ON ua_company.USER_ID = b.manager_id AND ua_company.NAME = 'company_id'
+        LEFT JOIN ${env.DB_DATABASE_USER}.USER_ENTITY u ON u.ID = b.manager_id
+        LEFT JOIN customer c ON c.id = b.customer_id
+        LEFT JOIN product p ON p.id = b.product_id
+        WHERE CAST(ua_company.VALUE AS UNSIGNED) = ${partnerId}
+          AND b.removed IS NULL
+        ORDER BY b.created DESC
+        LIMIT ${limit} OFFSET ${offset}
+      ) result
+    `;
+    const output = await this.databaseService.runMysqlQuery(query);
+    const items = output ? JSON.parse(output) : [];
+    const countQuery = `
+      SELECT COUNT(DISTINCT b.id)
+      FROM business b
+      INNER JOIN ${env.DB_DATABASE_USER}.USER_ATTRIBUTE ua_type
+        ON ua_type.USER_ID = b.manager_id AND ua_type.NAME = 'type' AND ua_type.VALUE = 'partner'
+      INNER JOIN ${env.DB_DATABASE_USER}.USER_ATTRIBUTE ua_company
+        ON ua_company.USER_ID = b.manager_id AND ua_company.NAME = 'company_id'
+      WHERE CAST(ua_company.VALUE AS UNSIGNED) = ${partnerId}
+        AND b.removed IS NULL
+    `;
+    const total = Number(await this.databaseService.runMysqlQuery(countQuery) || 0);
+    return {
+      items: items.map((item: any) => ({
+        id: item.id,
+        project: item.name || "-",
+        manager: item.manager || "-",
+        customer: item.customer || "-",
+        status: this.mapBusinessStatus(item.status),
+        product: item.product || "-",
+        startDate: item.issued || "-",
+        endDate: item.expired || "-",
+      })),
+      pagination: { page, limit, total },
+    };
+  }
+
   async createPartner(input: CreatePartnerInput) {
     const name = String(input.name || "").trim();
     const level = String(input.level || "GOLD").trim().toUpperCase();
@@ -423,6 +494,25 @@ export class PartnerService {
 
       return acc;
     }, {} as ProductCategoryMap);
+  }
+
+  private mapBusinessStatus(status?: string) {
+    const statusMap: Record<string, string> = {
+      standby: "대기 중",
+      meeting: "고객 미팅",
+      poc: "PoC",
+      bmt: "BMT",
+      ordering: "발주",
+      proposal: "제안",
+      ordersuccess: "수주 성공",
+      cancel: "취소",
+    };
+
+    if (!status) {
+      return "-";
+    }
+
+    return statusMap[status] || status;
   }
 
   private async buildWhereClause(query: PartnerQuery, authContext?: AuthContext) {

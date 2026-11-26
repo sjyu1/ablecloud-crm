@@ -25,6 +25,15 @@ export class PartnerController {
     }, request?.decodedData);
   }
 
+  @Get(":id/businesses")
+  getPartnerBusinesses(
+    @Param("id") id: string,
+    @Query("page") page?: string,
+    @Query("limit") limit?: string
+  ) {
+    return this.partnerService.getPartnerBusinesses(id, page, limit);
+  }
+
   @Get(":id")
   getPartnerDetail(@Param("id") id: string) {
     return this.partnerService.getPartnerDetail(id);

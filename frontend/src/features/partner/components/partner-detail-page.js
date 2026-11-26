@@ -4,6 +4,7 @@ import { useRouter } from "next/router";
 import { AdminLayout } from "@/features/common/components/admin-layout";
 import { getAuthToken } from "@/lib/auth";
 import { formatDateTime } from "@/lib/format-date";
+import { BusinessTable } from "@/features/business/components/business-table";
 
 function DetailField({ label, value }) {
   return (
@@ -32,6 +33,11 @@ export function PartnerDetailPage() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [error, setError] = useState("");
   const [activeTab, setActiveTab] = useState("detail");
+  const [businesses, setBusinesses] = useState([]);
+  const [businessPagination, setBusinessPagination] = useState({ page: 1, limit: 10, total: 0 });
+  const [isBusinessLoading, setIsBusinessLoading] = useState(false);
+  const [businessError, setBusinessError] = useState("");
+  const [businessesLoaded, setBusinessesLoaded] = useState(false);
 
   useEffect(() => {
     if (!router.isReady || !id) {
@@ -72,6 +78,39 @@ export function PartnerDetailPage() {
     } finally {
       setIsLoading(false);
     }
+  }
+
+  async function fetchPartnerBusinesses(page = 1) {
+    if (!id) return;
+    const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001";
+    const authToken = getAuthToken();
+    setIsBusinessLoading(true);
+    setBusinessError("");
+    try {
+      if (!authToken) throw new Error("로그인이 필요합니다.");
+      const params = new URLSearchParams({ page: String(page), limit: "10" });
+      const response = await fetch(`${apiBaseUrl}/partners/${id}/businesses?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!response.ok) throw new Error("파트너 사업 목록을 불러오지 못했습니다.");
+      const data = await response.json();
+      setBusinesses(data.items || []);
+      setBusinessPagination(data.pagination || { page: 1, limit: 10, total: 0 });
+      setBusinessesLoaded(true);
+    } catch (fetchError) {
+      setBusinessError(fetchError instanceof Error ? fetchError.message : "알 수 없는 오류가 발생했습니다.");
+    } finally {
+      setIsBusinessLoading(false);
+    }
+  }
+
+  function handleBusinessTab() {
+    setActiveTab("business");
+    if (!businessesLoaded) void fetchPartnerBusinesses(1);
+  }
+
+  function handleBusinessPageChange(page) {
+    void fetchPartnerBusinesses(page);
   }
 
   async function handleDelete() {
@@ -148,6 +187,9 @@ export function PartnerDetailPage() {
           <button className={activeTab === "manager" ? "tab is-active" : "tab"} type="button" onClick={() => setActiveTab("manager")}>
             담당자
           </button>
+          <button className={activeTab === "business" ? "tab is-active" : "tab"} type="button" onClick={handleBusinessTab}>
+            사업
+          </button>
         </div>
       </section>
 
@@ -210,6 +252,15 @@ export function PartnerDetailPage() {
           ) : (
             <p className="detail-feedback">등록된 담당자 정보가 없습니다.</p>
           )
+        ) : null}
+        {!isLoading && !error && partner && activeTab === "business" ? (
+          <BusinessTable
+            businesses={businesses}
+            isLoading={isBusinessLoading}
+            error={businessError}
+            pagination={businessPagination}
+            onPageChange={handleBusinessPageChange}
+          />
         ) : null}
       </section>
     </AdminLayout>
