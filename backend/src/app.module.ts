@@ -1,5 +1,5 @@
 import { Module } from "@nestjs/common";
-import { APP_GUARD } from "@nestjs/core";
+import { APP_GUARD, APP_INTERCEPTOR } from "@nestjs/core";
 import { AppController } from "./app.controller";
 import { AppService } from "./app.service";
 import { AuthGuard } from "./auth/auth.guard";
@@ -24,6 +24,8 @@ import { CreditService } from "./credit/credit.service";
 import { NoticeService } from "./notice/notice.service";
 import { DatabaseService } from "./database/database.service";
 import { UserService } from "./user/user.service";
+import { EventLogService } from "./event-log/event-log.service";
+import { EventLogInterceptor } from "./event-log/event-log.interceptor";
 
 @Module({
   imports: [],
@@ -41,6 +43,11 @@ import { UserService } from "./user/user.service";
     NoticeService,
     DatabaseService,
     UserService,
+    EventLogService,
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: EventLogInterceptor,
+    },
     {
       provide: APP_GUARD,
       useClass: AuthGuard,

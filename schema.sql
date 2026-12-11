@@ -1,3 +1,24 @@
+-- event_log
+CREATE TABLE IF NOT EXISTS `event_log` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `event_type` varchar(128) NOT NULL,
+  `entity_type` varchar(64) NOT NULL,
+  `entity_id` varchar(255) DEFAULT NULL,
+  `user_id` varchar(255) DEFAULT NULL,
+  `username` varchar(255) DEFAULT NULL,
+  `method` varchar(10) NOT NULL,
+  `path` varchar(1024) NOT NULL,
+  `status` enum('success','failure') NOT NULL,
+  `status_code` smallint unsigned NOT NULL,
+  `details` json DEFAULT NULL,
+  `created` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`id`),
+  KEY `idx_event_log_created` (`created`),
+  KEY `idx_event_log_entity` (`entity_type`,`entity_id`,`created`),
+  KEY `idx_event_log_user` (`user_id`,`created`),
+  KEY `idx_event_log_type` (`event_type`,`created`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 -- business
 CREATE TABLE `business` (
   `id` int NOT NULL AUTO_INCREMENT,

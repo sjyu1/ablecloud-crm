@@ -1,195 +1,133 @@
-import { useEffect, useState } from "react";
-import Link from "next/link";
-import { AdminLayout } from "@/features/common/components/admin-layout";
-import { UserTable } from "@/features/user/components/user-table";
-import { getAuthToken, getRole } from "@/lib/auth";
+import { useState } from "react";
+import { getAuthToken } from "@/lib/auth";
 
-const USER_TABS = ["PARTNER", "CUSTOMER", "VENDOR"];
-
-export function UserManagementPage() {
-  const [currentRole, setCurrentRole] = useState("user");
-  const visibleTabs = currentRole === "user" ? USER_TABS.filter((tab) => tab !== "VENDOR") : USER_TABS;
-  const defaultTab = visibleTabs[0] || "PARTNER";
-  const [users, setUsers] = useState([]);
-  const [isLoading, setIsLoading] = useState(true);
+export function UserOtpSetupModal({ username, onClose, onComplete }) {
+  const [setup, setSetup] = useState(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const [activeTab, setActiveTab] = useState(defaultTab);
-  const [searchType, setSearchType] = useState("id");
-  const [keyword, setKeyword] = useState("");
-  const [pagination, setPagination] = useState({
-    page: 1,
-    limit: 10,
-    total: 0,
-  });
 
-  useEffect(() => {
-    setCurrentRole(getRole());
-  }, []);
-
-  useEffect(() => {
-    void fetchUsers({
-      searchType: "id",
-      keyword: "",
-      type: defaultTab,
-      page: 1,
-    });
-  }, []);
-
-  async function fetchUsers(nextQuery) {
-    const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001";
-    const authToken = getAuthToken();
-    const params = new URLSearchParams();
-
-    params.set("searchType", nextQuery.searchType);
-    params.set("type", String(nextQuery.type || "PARTNER").toLowerCase());
-    params.set("page", String(nextQuery.page || 1));
-    params.set("limit", String(pagination.limit));
-
-    if (nextQuery.keyword) {
-      params.set("keyword", nextQuery.keyword);
-    }
-
-    setIsLoading(true);
-    setError("");
-
-    try {
-      if (!authToken) {
-        throw new Error("로그인이 필요합니다.");
-      }
-
-      const response = await fetch(`${apiBaseUrl}/users?${params.toString()}`, {
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-        },
-      });
-
-      if (!response.ok) {
-        throw new Error("사용자 데이터를 불러오지 못했습니다.");
-      }
-
-      const data = await response.json();
-      setUsers(data.items || []);
-      setPagination((current) => ({
-        ...current,
-        page: data.pagination?.page || nextQuery.page || 1,
-        limit: data.pagination?.limit || current.limit,
-        total: data.pagination?.total || 0,
-      }));
-    } catch (fetchError) {
-      setUsers([]);
-      setPagination((current) => ({
-        ...current,
-        total: 0,
-      }));
-      setError(fetchError instanceof Error ? fetchError.message : "알 수 없는 오류가 발생했습니다.");
-    } finally {
-      setIsLoading(false);
+  function closeModal() {
+    if (!isSubmitting) {
+      onClose();
     }
   }
 
-  function handleSubmit(event) {
+  async function handleSubmit(event) {
     event.preventDefault();
-    void fetchUsers({
-      searchType,
-      keyword,
-      type: activeTab,
-      page: 1,
-    });
-  }
-
-  function handleReset() {
-    setSearchType("id");
-    setKeyword("");
-    setActiveTab(defaultTab);
-    void fetchUsers({
-      searchType: "id",
-      keyword: "",
-      type: defaultTab,
-      page: 1,
-    });
-  }
-
-  function handlePageChange(nextPage) {
-    if (nextPage < 1 || nextPage === pagination.page) {
+    if (isSubmitting) {
       return;
     }
 
-    void fetchUsers({
-      searchType,
-      keyword,
-      type: activeTab,
-      page: nextPage,
-    });
-  }
+    const authToken = getAuthToken();
+    if (!authToken) {
+      setError("로그인이 필요합니다.");
+      return;
+    }
 
-  function handleTabChange(nextTab) {
-    setActiveTab(nextTab);
-    void fetchUsers({
-      searchType,
-      keyword,
-      type: nextTab,
-      page: 1,
-    });
+    if (setup && !window.confirm("OTP를 설정하시겠습니까?")) {
+      return;
+    }
+
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const body = setup
+      ? { setupId: setup.setupId, otp: values.get("otp"), label: values.get("label") }
+      : { password: values.get("password") };
+    const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001";
+    const path = `/users/${encodeURIComponent(username)}/otp-credentials/setup${setup ? "/confirm" : ""}`;
+
+    setError("");
+    setIsSubmitting(true);
+    try {
+      const response = await fetch(`${apiBaseUrl}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        if (response.status === 410) {
+          setSetup(null);
+        }
+        throw new Error(data.message || "OTP를 설정하지 못했습니다.");
+      }
+
+      form.reset();
+      if (setup) {
+        onComplete();
+      } else {
+        setSetup(data);
+      }
+    } catch (setupError) {
+      setError(setupError instanceof Error ? setupError.message : "OTP를 설정하지 못했습니다.");
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
   return (
-    <AdminLayout
-      activePath="/user"
-      title="사용자 관리"
-      actions={
-        <Link href="/users/create" legacyBehavior>
-          <a className="primary-button">사용자 등록</a>
-        </Link>
-      }
-    >
-      <section className="toolbar toolbar-business">
-        <div className="toolbar-spacer" />
-
-        <form className="search-bar" onSubmit={handleSubmit}>
-          <select
-            className="search-select"
-            value={searchType}
-            aria-label="검색 구분"
-            onChange={(event) => setSearchType(event.target.value)}
-          >
-            <option value="id">아이디</option>
-            <option value="email">이메일</option>
-            <option value="name">이름</option>
-            <option value="company">회사</option>
-          </select>
-          <input
-            className="search-input"
-            type="text"
-            placeholder="검색어 입력"
-            aria-label="검색어 입력"
-            value={keyword}
-            onChange={(event) => setKeyword(event.target.value)}
-          />
-          <button className="action-button action-button-primary" type="submit">
-            검색
-          </button>
-          <button className="action-button action-button-muted" type="button" onClick={handleReset}>
-            초기화
-          </button>
-        </form>
-      </section>
-
-      <section className="toolbar">
-        <div className="tabs" aria-label="사용자 구분 탭">
-          {visibleTabs.map((tab) => (
-            <button
-              key={tab}
-              className={activeTab === tab ? "tab is-active" : "tab"}
-              type="button"
-              onClick={() => handleTabChange(tab)}
-            >
-              {tab}
+    <div className="modal-overlay" role="presentation" onClick={closeModal}>
+      <div
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="user-otp-setup-title"
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            closeModal();
+          }
+        }}
+      >
+        <h2 id="user-otp-setup-title" className="detail-section-title">OTP 설정</h2>
+        <form key={setup ? "confirm" : "password"} onSubmit={handleSubmit}>
+          {setup ? (
+            <>
+              <p>인증 앱에서 QR 코드를 스캔하고, 5분 안에 현재 OTP 코드를 입력해 주세요.</p>
+              <img className="otp-setup-qr" src={setup.qrCode} alt="인증 앱에 등록할 OTP QR 코드" />
+              <div className="license-create-grid">
+                <label className="form-field">
+                  <span className="form-label">OTP 코드</span>
+                  <input
+                    className="form-control"
+                    name="otp"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    pattern={`[0-9]{${setup.digits}}`}
+                    maxLength={setup.digits}
+                    autoFocus
+                    required
+                  />
+                </label>
+                <label className="form-field">
+                  <span className="form-label">기기 이름 (선택)</span>
+                  <input className="form-control" name="label" maxLength={64} />
+                </label>
+              </div>
+            </>
+          ) : (
+            <div className="license-create-grid">
+              <label className="form-field">
+                <span className="form-label">아이디</span>
+                <input className="form-control" type="text" name="username" value={username} readOnly autoComplete="username" />
+              </label>
+              <label className="form-field">
+                <span className="form-label">현재 비밀번호</span>
+                <input className="form-control" name="password" type="password" autoComplete="current-password" autoFocus required />
+              </label>
+            </div>
+          )}
+          {error ? <p className="form-feedback form-feedback-error" role="alert">{error}</p> : null}
+          <div className="form-actions">
+            <button className="secondary-button" type="button" onClick={closeModal} disabled={isSubmitting}>
+              취소
             </button>
-          ))}
-        </div>
-      </section>
-
-      <UserTable users={users} error={error} isLoading={isLoading} onPageChange={handlePageChange} pagination={pagination} />
-    </AdminLayout>
+            <button className="primary-button" type="submit" disabled={isSubmitting}>
+              {isSubmitting ? "확인 중..." : setup ? "OTP 등록" : "다음"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
 }

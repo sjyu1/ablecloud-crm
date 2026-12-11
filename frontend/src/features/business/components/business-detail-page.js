@@ -355,7 +355,7 @@ export function BusinessDetailPage() {
         ) : null}
       </section>
       {isVersionModalOpen ? (
-        <div className="modal-overlay" role="presentation" onClick={closeVersionModal}>
+        <div className="modal-overlay" role="presentation">
           <div
             className="modal-card"
             role="dialog"

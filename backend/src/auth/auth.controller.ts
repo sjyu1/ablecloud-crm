@@ -8,7 +8,7 @@ export class AuthController {
 
   @Public()
   @Post("login")
-  login(@Body("username") username?: string, @Body("password") password?: string) {
-    return this.authService.login(username, password);
+  login(@Body("username") username?: string, @Body("password") password?: string, @Body("otp") otp?: string) {
+    return this.authService.login(username, password, otp);
   }
 }

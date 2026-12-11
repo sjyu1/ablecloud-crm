@@ -1,7 +1,11 @@
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, GoneException, Injectable, NotFoundException } from "@nestjs/common";
+import { createHash, randomUUID } from "crypto";
 import { request as httpRequest } from "http";
 import { request as httpsRequest } from "https";
+import { Secret, TOTP } from "otpauth";
+import qrcode = require("qrcode-generator");
 import { URL } from "url";
+import { AuthService } from "../auth/auth.service";
 import { DatabaseService } from "../database/database.service";
 import { getEnv } from "../env";
 
@@ -14,9 +18,15 @@ type UserQuery = {
 };
 
 type AuthContext = {
+  sub?: string;
   userId?: string;
   role?: string;
   preferred_username?: string;
+};
+
+type KeycloakAccount = {
+  userId: string;
+  enabled: number;
 };
 
 type CreateUserInput = {
@@ -42,12 +52,35 @@ type UpdateUserInput = {
   telnum?: string;
 };
 
+type OtpPolicy = {
+  type: string;
+  algorithm: string;
+  digits: number;
+  period: number;
+  window: number;
+};
+
+type PendingOtpSetup = {
+  id: string;
+  sessionHash: string;
+  totp: TOTP;
+  policy: OtpPolicy;
+  expiresAt: number;
+  attempts: number;
+  timer: ReturnType<typeof setTimeout>;
+};
+
 const VALID_USER_TYPES = ["partner", "customer", "vendor"];
 const CUSTOMER_TEMPORARY_PASSWORD = "Ablecloud1!";
+const OTP_SETUP_DURATION_MS = 5 * 60 * 1000;
+const OTP_SETUP_MAX_ATTEMPTS = 5;
 
 @Injectable()
 export class UserService {
-  constructor(private readonly databaseService: DatabaseService) {}
+  private readonly pendingOtpSetups = new Map<string, PendingOtpSetup>();
+  private readonly activeOtpSetups = new Set<string>();
+
+  constructor(private readonly databaseService: DatabaseService, private readonly authService: AuthService) {}
 
   async getUsers(query: UserQuery, authContext?: AuthContext) {
     const page = Math.max(Number(query.page || 1), 1);
@@ -56,13 +89,15 @@ export class UserService {
     const whereClause = await this.buildUserWhereClause(query, authContext);
     const items = await this.fetchUserItems(whereClause, limit, offset);
     const total = await this.fetchUserCount(whereClause);
+    const accountLocks = await this.readAccountLocks(items);
 
     return {
-      items: items.map((item: any) => ({
+      items: items.map((item: any, index: number) => ({
         id: item.username || "-",
         email: item.email || "-",
         name: item.name || "-",
         role: this.normalizeUserRole(item.role),
+        accountLocked: accountLocks[index],
         company: item.company || "-",
         type: String(item.type || "").toUpperCase(),
       })),
@@ -74,22 +109,258 @@ export class UserService {
     };
   }
 
-  async getUserDetail(id: string) {
+  async getUserDetail(id: string, authContext?: AuthContext) {
     const item = await this.fetchUserDetail(id);
 
     if (!item) {
       throw new NotFoundException("사용자 정보를 찾을 수 없습니다.");
     }
 
+    const canConfigureOtp = Boolean(item.username && item.username === authContext?.preferred_username);
+    const accountLock = this.readAccountLocks([item]);
+    let otpLoginEnabled: boolean | null | undefined;
+    if (authContext?.role === "admin" && !canConfigureOtp) {
+      try {
+        const { credentials } = await this.readKeycloakOtpCredentials(item.userId);
+        otpLoginEnabled = credentials.length > 0;
+      } catch {
+        otpLoginEnabled = null;
+      }
+    }
+
+    const [accountLocked] = await accountLock;
     return {
       id: item.username || "-",
       email: item.email || "-",
       name: item.name || "-",
       role: this.normalizeUserRole(item.role),
+      accountLocked,
+      canUnlockAccount: authContext?.role === "admin" && accountLocked === true,
       company: item.company || "-",
       type: String(item.type || "").toUpperCase(),
       telnum: item.telnum || "-",
+      canConfigureOtp,
+      otpLoginEnabled,
     };
+  }
+
+  async unlockAccount(id: string, authContext?: AuthContext) {
+    if (authContext?.role !== "admin") {
+      throw new ForbiddenException("관리자만 계정 잠금을 해제할 수 있습니다.");
+    }
+
+    const account = await this.fetchUserDetail(id);
+    if (!account) {
+      throw new NotFoundException("사용자 정보를 찾을 수 없습니다.");
+    }
+
+    const signal = AbortSignal.timeout(5000);
+    try {
+      const token = await this.getAdminAccessToken(signal);
+      const headers = { Authorization: `Bearer ${token}`, "Cache-Control": "no-cache" };
+      const userUrl = this.keycloakUserUrl(account.userId);
+
+      if (account.enabled === 0) {
+        const response = await fetch(userUrl, {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: true }),
+          redirect: "error",
+          signal,
+        });
+        if (!response.ok) {
+          throw new Error("Keycloak could not enable the account");
+        }
+      } else if (await this.readBruteForceLock(account.userId, headers, signal)) {
+        const response = await fetch(this.keycloakBruteForceUrl(account.userId), {
+          method: "DELETE", headers, redirect: "error", signal,
+        });
+        if (!response.ok) {
+          throw new Error("Keycloak could not clear the login failures");
+        }
+      }
+
+      const response = await fetch(userUrl, { headers, redirect: "error", signal });
+      const user = response.ok ? await response.json() : null;
+      if (typeof user?.enabled !== "boolean") {
+        throw new Error("Invalid Keycloak account state");
+      }
+      return { accountLocked: !user.enabled };
+    } catch {
+      throw new BadGatewayException("Keycloak에서 계정 잠금 해제를 확인하지 못했습니다.");
+    }
+  }
+
+  async getOtpCredentials(username: string, authContext?: AuthContext) {
+    if (!authContext?.sub || authContext.preferred_username !== username) {
+      throw new ForbiddenException("본인 계정의 OTP만 조회할 수 있습니다.");
+    }
+
+    const { credentials } = await this.readKeycloakOtpCredentials(authContext.sub);
+    return {
+      credentialIds: credentials.map((credential) => credential.id),
+      credentialLabels: Object.fromEntries(credentials.map((credential) => [
+        credential.id,
+        typeof credential.userLabel === "string" ? credential.userLabel.trim() : "",
+      ])),
+    };
+  }
+
+  async startOtpSetup(username: string, password?: string, authorization?: string, authContext?: AuthContext) {
+    if (!authContext?.sub || authContext.preferred_username !== username || !authorization) {
+      throw new ForbiddenException("본인 계정의 OTP만 설정할 수 있습니다.");
+    }
+    const userId = authContext.sub;
+
+    return this.withOtpSetupLock(userId, async () => {
+      const { credentials } = await this.readKeycloakOtpCredentials(userId);
+      if (credentials.length) {
+        throw new ConflictException("OTP가 이미 등록되어 있습니다.");
+      }
+
+      await this.authService.verifyPassword(userId, username, password);
+      const policy = await this.getTotpPolicy();
+      const totp = new TOTP({
+        issuer: "ABLESTACK CRM",
+        label: username,
+        secret: new Secret({ size: 32 }),
+        algorithm: policy.algorithm.slice(4),
+        digits: policy.digits,
+        period: policy.period,
+      });
+      const qr = qrcode(0, "M");
+      const setupId = randomUUID();
+      qr.addData(totp.toString());
+      qr.make();
+
+      this.clearOtpSetup(userId);
+      const expiresAt = Date.now() + OTP_SETUP_DURATION_MS;
+      const timer = setTimeout(() => this.clearOtpSetup(userId), OTP_SETUP_DURATION_MS);
+      timer.unref();
+      this.pendingOtpSetups.set(userId, {
+        id: setupId,
+        sessionHash: createHash("sha256").update(authorization.trim()).digest("hex"),
+        totp,
+        policy,
+        expiresAt,
+        attempts: 0,
+        timer,
+      });
+
+      return { setupId, qrCode: qr.createDataURL(5, 20), digits: policy.digits };
+    });
+  }
+
+  async confirmOtpSetup(
+    username: string,
+    input: { setupId?: string; otp?: string; label?: string },
+    authorization?: string,
+    authContext?: AuthContext
+  ) {
+    if (!authContext?.sub || authContext.preferred_username !== username || !authorization) {
+      throw new ForbiddenException("본인 계정의 OTP만 설정할 수 있습니다.");
+    }
+    const userId = authContext.sub;
+
+    return this.withOtpSetupLock(userId, async () => {
+      const setup = this.pendingOtpSetups.get(userId);
+      const sessionHash = createHash("sha256").update(authorization.trim()).digest("hex");
+      if (!setup || setup.id !== input.setupId || setup.sessionHash !== sessionHash || setup.expiresAt <= Date.now()) {
+        throw new GoneException("OTP 등록 세션이 만료되었습니다. 다시 시작해 주세요.");
+      }
+      if (input.label !== undefined && (typeof input.label !== "string" || input.label.length > 64)) {
+        throw new BadRequestException("기기 이름은 64자 이하로 입력해 주세요.");
+      }
+
+      const { otp } = input;
+      if (typeof otp !== "string" || otp.length !== setup.policy.digits || !/^\d+$/.test(otp)) {
+        throw new BadRequestException(`인증 앱에 표시된 ${setup.policy.digits}자리 OTP 코드를 입력해 주세요.`);
+      }
+      const delta = setup.totp.validate({ token: otp, window: setup.policy.window });
+      if (delta === null) {
+        setup.attempts += 1;
+        if (setup.attempts >= OTP_SETUP_MAX_ATTEMPTS) {
+          this.clearOtpSetup(userId);
+          throw new GoneException("OTP 입력 횟수를 초과했습니다. 다시 시작해 주세요.");
+        }
+        throw new BadRequestException("OTP 코드가 올바르지 않습니다. 인증 앱의 현재 코드를 확인해 주세요.");
+      }
+
+      const { token, credentials } = await this.readKeycloakOtpCredentials(userId);
+      if (credentials.some(({ id }) => id === setup.id)) {
+        this.clearOtpSetup(userId);
+        return { message: "OTP가 설정되었습니다." };
+      }
+      if (credentials.length) {
+        this.clearOtpSetup(userId);
+        throw new ConflictException("OTP가 이미 등록되어 있습니다.");
+      }
+
+      try {
+        const response = await fetch(this.keycloakUserUrl(userId), {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ credentials: [{
+            id: setup.id,
+            type: "otp",
+            userLabel: input.label?.trim() || "인증 앱",
+            secretData: JSON.stringify({ value: setup.totp.secret.base32 }),
+            credentialData: JSON.stringify({
+              subType: "totp",
+              digits: setup.policy.digits,
+              algorithm: setup.policy.algorithm,
+              period: setup.policy.period,
+              counter: 0,
+              secretEncoding: "BASE32",
+            }),
+          }] }),
+          redirect: "error",
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) {
+          throw new Error("Keycloak OTP enrollment failed");
+        }
+      } catch {
+        throw new BadGatewayException("Keycloak에 OTP를 등록하지 못했습니다.");
+      }
+
+      this.clearOtpSetup(userId);
+      return { message: "OTP가 설정되었습니다." };
+    });
+  }
+
+  async removeOtpCredential(
+    username: string,
+    credentialId: string,
+    input: { password?: string; otp?: string },
+    authContext?: AuthContext
+  ) {
+    if (!authContext?.sub || authContext.preferred_username !== username) {
+      throw new ForbiddenException("본인 계정의 OTP만 해제할 수 있습니다.");
+    }
+
+    const { token, credentials } = await this.readKeycloakOtpCredentials(authContext.sub);
+    if (!credentials.some(({ id }) => id === credentialId)) {
+      throw new NotFoundException("해제할 OTP를 찾을 수 없습니다.");
+    }
+
+    await this.authService.verifyOtpCredentials(authContext.sub, username, input.password, input.otp);
+
+    try {
+      const response = await fetch(`${this.keycloakUserUrl(authContext.sub)}/credentials/${encodeURIComponent(credentialId)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (response.status !== 204 && response.status !== 404) {
+        throw new Error("Keycloak OTP removal failed");
+      }
+    } catch {
+      throw new BadGatewayException("Keycloak에서 OTP를 해제하지 못했습니다.");
+    }
+
+    return { message: "OTP가 해제되었습니다." };
   }
 
   async getUserFormOptions(authContext?: AuthContext) {
@@ -510,10 +781,12 @@ export class UserService {
       SELECT COALESCE(
         JSON_ARRAYAGG(
           JSON_OBJECT(
+            'userId', result.user_id,
             'username', result.username,
             'email', result.email,
             'name', result.name,
             'role', result.role,
+            'enabled', result.enabled,
             'company', result.company,
             'type', result.type,
             'telnum', result.telnum
@@ -523,10 +796,12 @@ export class UserService {
       ) AS payload
       FROM (
         SELECT
+          u.ID AS user_id,
           u.USERNAME AS username,
           COALESCE(NULLIF(u.EMAIL, ''), '-') AS email,
           COALESCE(NULLIF(TRIM(COALESCE(u.FIRST_NAME, '')), ''), u.USERNAME, '-') AS name,
           COALESCE(NULLIF(GROUP_CONCAT(DISTINCT kr.NAME ORDER BY kr.NAME SEPARATOR ', '), ''), 'User') AS role,
+          CAST(u.ENABLED AS UNSIGNED) AS enabled,
           ut.type AS type,
           COALESCE(NULLIF(MAX(CASE WHEN ua_tel.NAME = 'telnum' THEN ua_tel.VALUE END), ''), '-') AS telnum,
           CASE
@@ -544,7 +819,7 @@ export class UserService {
         LEFT JOIN ${env.DB_DATABASE_USER}.KEYCLOAK_ROLE kr ON urm.ROLE_ID = kr.ID
         LEFT JOIN ${env.DB_DATABASE_USER}.USER_ATTRIBUTE ua_tel ON u.ID = ua_tel.USER_ID AND ua_tel.NAME = 'telnum'
         ${whereClause}
-        GROUP BY u.ID, u.USERNAME, u.EMAIL, u.FIRST_NAME, ut.type, partner.name, customer.name
+        GROUP BY u.ID, u.USERNAME, u.EMAIL, u.FIRST_NAME, u.ENABLED, ut.type, partner.name, customer.name
         ORDER BY u.CREATED_TIMESTAMP DESC, u.USERNAME ASC
         LIMIT ${limit} OFFSET ${offset}
       ) result
@@ -557,6 +832,7 @@ export class UserService {
   private async fetchUserDetail(id: string) {
     const env = getEnv();
     const escapedId = this.databaseService.escapeSqlString(id);
+    const realm = this.databaseService.escapeSqlString(env.KEYCLOAK_REALM);
     const query = `
       WITH user_company AS (
         SELECT USER_ID AS user_id, VALUE AS company_id
@@ -570,20 +846,24 @@ export class UserService {
           AND VALUE IN ('partner', 'customer', 'vendor')
       )
       SELECT JSON_OBJECT(
+        'userId', result.user_id,
         'username', result.username,
         'email', result.email,
         'name', result.name,
         'role', result.role,
+        'enabled', result.enabled,
         'type', result.type,
         'company', result.company,
         'telnum', result.telnum
       ) AS payload
       FROM (
         SELECT
+          u.ID AS user_id,
           u.USERNAME AS username,
           COALESCE(NULLIF(u.EMAIL, ''), '-') AS email,
           COALESCE(NULLIF(TRIM(COALESCE(u.FIRST_NAME, '')), ''), u.USERNAME, '-') AS name,
           COALESCE(NULLIF(GROUP_CONCAT(DISTINCT kr.NAME ORDER BY kr.NAME SEPARATOR ', '), ''), 'User') AS role,
+          CAST(u.ENABLED AS UNSIGNED) AS enabled,
           ut.type AS type,
           COALESCE(NULLIF(MAX(CASE WHEN ua_tel.NAME = 'telnum' THEN ua_tel.VALUE END), ''), '-') AS telnum,
           CASE
@@ -593,6 +873,7 @@ export class UserService {
             ELSE '-'
           END AS company
         FROM ${env.DB_DATABASE_USER}.USER_ENTITY u
+        INNER JOIN ${env.DB_DATABASE_USER}.REALM realm ON realm.ID = u.REALM_ID AND realm.NAME = '${realm}'
         INNER JOIN user_type ut ON u.ID = ut.user_id
         LEFT JOIN user_company uc ON u.ID = uc.user_id
         LEFT JOIN partner ON ut.type = 'partner' AND uc.company_id = CAST(partner.id AS CHAR) AND partner.removed IS NULL
@@ -601,7 +882,7 @@ export class UserService {
         LEFT JOIN ${env.DB_DATABASE_USER}.KEYCLOAK_ROLE kr ON urm.ROLE_ID = kr.ID
         LEFT JOIN ${env.DB_DATABASE_USER}.USER_ATTRIBUTE ua_tel ON u.ID = ua_tel.USER_ID AND ua_tel.NAME = 'telnum'
         WHERE u.USERNAME = '${escapedId}'
-        GROUP BY u.ID, u.USERNAME, u.EMAIL, u.FIRST_NAME, ut.type, partner.name, customer.name
+        GROUP BY u.ID, u.USERNAME, u.EMAIL, u.FIRST_NAME, u.ENABLED, ut.type, partner.name, customer.name
         LIMIT 1
       ) result
     `;
@@ -640,7 +921,9 @@ export class UserService {
   }
 
   private async buildUserWhereClause(query: UserQuery, authContext?: AuthContext) {
-    const conditions = ["1 = 1"];
+    const env = getEnv();
+    const realm = this.databaseService.escapeSqlString(env.KEYCLOAK_REALM);
+    const conditions = [`u.REALM_ID IN (SELECT ID FROM ${env.DB_DATABASE_USER}.REALM WHERE NAME = '${realm}')`];
     const normalizedType = String(query.type || "partner").toLowerCase();
 
     if (authContext?.role === "user") {
@@ -700,7 +983,126 @@ export class UserService {
     return "User";
   }
 
-  private async getAdminAccessToken() {
+  private keycloakAdminRealmUrl() {
+    const env = getEnv();
+    const realm = encodeURIComponent(env.KEYCLOAK_REALM);
+    return `${env.KEYCLOAK_API_URL.replace(/\/+$/, "")}/admin/realms/${realm}`;
+  }
+
+  private keycloakUserUrl(userId: string) {
+    return `${this.keycloakAdminRealmUrl()}/users/${encodeURIComponent(userId)}`;
+  }
+
+  private keycloakBruteForceUrl(userId: string) {
+    return `${this.keycloakAdminRealmUrl()}/attack-detection/brute-force/users/${encodeURIComponent(userId)}`;
+  }
+
+  private async readBruteForceLock(userId: string, headers: Record<string, string>, signal: AbortSignal) {
+    const response = await fetch(this.keycloakBruteForceUrl(userId), { headers, signal, redirect: "error" });
+    const status = response.ok ? await response.json() : null;
+    if (typeof status?.disabled !== "boolean") {
+      throw new Error("Invalid Keycloak lock status");
+    }
+    return status.disabled;
+  }
+
+  private async readAccountLocks(users: KeycloakAccount[]) {
+    const locks = users.map<boolean | null>(({ enabled }) => enabled === 0 ? true : null);
+    if (locks.every((locked) => locked === true)) {
+      return locks;
+    }
+
+    const signal = AbortSignal.timeout(4000);
+    let token: string;
+    try {
+      token = await this.getAdminAccessToken(signal);
+    } catch {
+      return locks;
+    }
+
+    const headers = { Authorization: `Bearer ${token}`, "Cache-Control": "no-cache" };
+    const batchSize = 10;
+    for (let offset = 0; offset < users.length && !signal.aborted; offset += batchSize) {
+      await Promise.all(users.slice(offset, offset + batchSize).map(async (user, index) => {
+        if (user.enabled === 0) {
+          return;
+        }
+
+        try {
+          locks[offset + index] = await this.readBruteForceLock(user.userId, headers, signal);
+        } catch {
+          // Leave the lock status unknown when Keycloak cannot confirm it.
+        }
+      }));
+    }
+    return locks;
+  }
+
+  private async readKeycloakOtpCredentials(userId: string) {
+    try {
+      const token = await this.getAdminAccessToken();
+      const credentials = await this.requestJson(`${this.keycloakUserUrl(userId)}/credentials`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}`, "Cache-Control": "no-cache" },
+      });
+      if (!Array.isArray(credentials)) {
+        throw new Error("Invalid Keycloak credentials response");
+      }
+      const otpCredentials: { id: string; userLabel?: string }[] = credentials.filter((credential) => credential?.type === "otp");
+      if (otpCredentials.some(({ id }) => typeof id !== "string" || !id.trim())) {
+        throw new Error("Invalid Keycloak OTP credential ID");
+      }
+      return { token, credentials: otpCredentials };
+    } catch {
+      throw new BadGatewayException("Keycloak에서 OTP 등록 상태를 확인하지 못했습니다.");
+    }
+  }
+
+  private async getTotpPolicy(): Promise<OtpPolicy> {
+    const env = getEnv();
+    const realm = this.databaseService.escapeSqlString(env.KEYCLOAK_REALM);
+    let policy: OtpPolicy | null;
+    try {
+      const result = await this.databaseService.runMysqlQuery(`
+        SELECT JSON_OBJECT('type', OTP_POLICY_TYPE, 'algorithm', OTP_POLICY_ALG, 'digits', OTP_POLICY_DIGITS,
+          'period', OTP_POLICY_PERIOD, 'window', OTP_POLICY_WINDOW)
+        FROM REALM WHERE NAME = '${realm}'
+      `, env.DB_DATABASE_USER);
+      policy = result ? JSON.parse(result) : null;
+    } catch {
+      throw new BadGatewayException("Keycloak OTP 정책을 읽을 수 없습니다.");
+    }
+    if (
+      policy?.type !== "totp" || !["HmacSHA1", "HmacSHA256", "HmacSHA512"].includes(policy.algorithm) ||
+      ![6, 8].includes(policy.digits) || !Number.isInteger(policy.period) || policy.period <= 0 ||
+      !Number.isInteger(policy.window) || policy.window < 0
+    ) {
+      throw new BadGatewayException("Keycloak의 TOTP 정책을 확인해 주세요.");
+    }
+    return policy;
+  }
+
+  private clearOtpSetup(userId: string) {
+    const setup = this.pendingOtpSetups.get(userId);
+    if (setup) {
+      clearTimeout(setup.timer);
+      this.pendingOtpSetups.delete(userId);
+    }
+  }
+
+  private async withOtpSetupLock<T>(userId: string, operation: () => Promise<T>): Promise<T> {
+    if (this.activeOtpSetups.has(userId)) {
+      throw new ConflictException("OTP 설정 요청을 처리 중입니다. 잠시 후 다시 시도해 주세요.");
+    }
+    this.activeOtpSetups.add(userId);
+    try {
+      return await operation();
+    } finally {
+      this.activeOtpSetups.delete(userId);
+    }
+  }
+
+  private async getAdminAccessToken(signal?: AbortSignal) {
     const env = getEnv();
 
     if (!env.KEYCLOAK_API_URL || !env.KEYCLOAK_REALM || !env.CLIENT_ID) {
@@ -712,7 +1114,7 @@ export class UserService {
       client_id: env.CLIENT_ID,
       client_secret: env.CLIENT_SECRET,
       grant_type: "client_credentials",
-    });
+    }, signal);
 
     if (!data.access_token) {
       throw new BadRequestException("Keycloak 관리자 토큰을 가져오지 못했습니다.");
@@ -761,7 +1163,7 @@ export class UserService {
     return JSON.parse(output);
   }
 
-  private requestForm(url: string, formData: Record<string, string>) {
+  private requestForm(url: string, formData: Record<string, string>, signal?: AbortSignal) {
     return new Promise<Record<string, any>>((resolve, reject) => {
       const target = new URL(url);
       const body = new URLSearchParams(formData).toString();
@@ -774,6 +1176,7 @@ export class UserService {
           port: target.port,
           path: `${target.pathname}${target.search}`,
           method: "POST",
+          signal,
           headers: {
             "Content-Type": "application/x-www-form-urlencoded",
             "Content-Length": Buffer.byteLength(body),

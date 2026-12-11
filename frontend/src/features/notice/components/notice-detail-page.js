@@ -249,7 +249,7 @@ export function NoticeDetailPage() {
         ) : null}
       </section>
       {isMailTargetModalOpen ? (
-        <div className="modal-overlay" role="presentation" onClick={closeMailTargetModal}>
+        <div className="modal-overlay" role="presentation">
           <div
             className="modal-card notice-mail-target-modal"
             role="dialog"

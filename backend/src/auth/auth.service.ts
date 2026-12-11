@@ -1,14 +1,19 @@
-import { Injectable, UnauthorizedException } from "@nestjs/common";
+import { BadRequestException, Injectable, UnauthorizedException } from "@nestjs/common";
 import { request as httpRequest } from "http";
 import { request as httpsRequest } from "https";
 import { URL } from "url";
 import { getEnv } from "../env";
+import { readTokenIdentity } from "./token-identity";
 
 @Injectable()
 export class AuthService {
-  async login(username?: string, password?: string) {
+  async login(username?: string, password?: string, otp = "") {
     if (!username || !password) {
       throw new UnauthorizedException("아이디와 비밀번호를 입력해주세요.");
+    }
+
+    if (typeof otp !== "string" || (otp && !/^\d{6,8}$/.test(otp))) {
+      throw new BadRequestException("인증 앱에 표시된 OTP 코드를 입력해 주세요.");
     }
 
     const env = getEnv();
@@ -19,30 +24,66 @@ export class AuthService {
 
     const tokenUrl = `${env.KEYCLOAK_API_URL}/realms/${env.KEYCLOAK_REALM}/protocol/openid-connect/token`;
 
+    let data: Record<string, any>;
     try {
-      const data = await this.requestForm(tokenUrl, {
+      data = await this.requestForm(tokenUrl, {
         client_id: env.CLIENT_ID,
         client_secret: env.CLIENT_SECRET,
         grant_type: env.GRANT_TYPE,
         scope: env.SCOPE,
         username,
         password,
+        ...(otp ? { totp: otp } : {}),
       });
-
-      if (data.error || !data.access_token) {
-        throw new Error(data.error || "Login failed");
-      }
-
-      console.log("Login successful for user:", username);
-
-      return {
-        token: data.access_token,
-        user: {
-          username,
-        },
-      };
-    } catch (error) {
+    } catch {
       throw new UnauthorizedException("아이디 또는 비밀번호가 올바르지 않습니다.");
+    }
+
+    if (!otp && data?.error === "invalid_grant" && data.error_description === "crm_otp_required") {
+      throw new UnauthorizedException({ code: "OTP_REQUIRED", message: "인증 앱에 표시된 OTP 코드를 입력해 주세요." });
+    }
+
+    if (data?.error || typeof data?.access_token !== "string" || !data.access_token) {
+      const message = otp
+        ? "아이디, 비밀번호 또는 OTP 코드가 올바르지 않습니다."
+        : "아이디 또는 비밀번호가 올바르지 않습니다.";
+      if (data?.error === "invalid_grant" && data.error_description === "Invalid user credentials") {
+        throw new UnauthorizedException({ code: "INVALID_CREDENTIALS", message });
+      }
+      throw new UnauthorizedException(message);
+    }
+
+    console.log("Login successful for user:", username);
+
+    return {
+      token: data.access_token,
+      user: {
+        username,
+        role: readTokenIdentity(data.access_token).role,
+      },
+    };
+  }
+
+  async verifyOtpCredentials(userId: string, username: string, password?: string, otp?: string) {
+    if (typeof password !== "string" || !password || typeof otp !== "string" || !/^\d{6,8}$/.test(otp)) {
+      throw new BadRequestException("현재 비밀번호와 OTP 코드를 입력해 주세요.");
+    }
+
+    await this.verifyLoginSubject(userId, username, password, otp);
+  }
+
+  async verifyPassword(userId: string, username: string, password?: string) {
+    if (typeof password !== "string" || !password) {
+      throw new BadRequestException("현재 비밀번호를 입력해 주세요.");
+    }
+
+    await this.verifyLoginSubject(userId, username, password);
+  }
+
+  private async verifyLoginSubject(userId: string, username: string, password: string, otp?: string) {
+    const { token } = await this.login(username, password, otp);
+    if (readTokenIdentity(token).userId !== userId) {
+      throw new UnauthorizedException("본인 인증 정보를 확인하지 못했습니다.");
     }
   }
 

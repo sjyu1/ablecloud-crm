@@ -11,6 +11,8 @@
     "@nestjs/core": "8.4.7",
     "@nestjs/platform-express": "8.4.7",
     "nodemailer": "^8.0.7",
+    "otpauth": "9.4.1",
+    "qrcode-generator": "2.0.4",
     "reflect-metadata": "0.1.13",
     "rxjs": "7.5.7",
     "uuid": "^14.0.0"

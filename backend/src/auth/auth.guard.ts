@@ -12,19 +12,12 @@ import { request as httpsRequest } from "https";
 import { URL } from "url";
 import { getEnv } from "../env";
 import { IS_PUBLIC_KEY } from "./public.decorator";
+import { readTokenIdentity } from "./token-identity";
 
 type UserInfoResponse = {
   sub: string;
   email_verified: boolean;
   preferred_username: string;
-};
-
-type TokenPayload = {
-  sub?: string;
-  realm_access?: {
-    roles?: string[];
-  };
-  resource_access?: Record<string, { roles?: string[] }>;
 };
 
 @Injectable()
@@ -51,7 +44,8 @@ export class AuthGuard implements CanActivate {
       }
 
       const resp = await this.getUserInfo(authorization);
-      const tokenInfo = this.parseTokenInfo(authorization);
+      const [, token = ""] = authorization.split(" ");
+      const tokenInfo = readTokenIdentity(token);
       request.decodedData = {
         ...resp,
         ...tokenInfo,
@@ -141,41 +135,5 @@ export class AuthGuard implements CanActivate {
       req.on("error", reject);
       req.end();
     });
-  }
-
-  private parseTokenInfo(authorization: string) {
-    const [, token = ""] = authorization.split(" ");
-    const [, payload = ""] = token.split(".");
-
-    if (!payload) {
-      return {
-        role: "user",
-        roles: [],
-      };
-    }
-
-    try {
-      const normalized = payload.replace(/-/g, "+").replace(/_/g, "/");
-      const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
-      const parsedPayload = JSON.parse(
-        Buffer.from(padded, "base64").toString("utf8")
-      ) as TokenPayload;
-      const realmRoles = parsedPayload.realm_access?.roles || [];
-      const clientRoles = Object.values(parsedPayload.resource_access || {}).flatMap(
-        (resource) => resource?.roles || []
-      );
-      const roles = [...new Set([...realmRoles, ...clientRoles])];
-
-      return {
-        userId: parsedPayload.sub || "",
-        role: roles.includes("Admin") ? "admin" : "user",
-        roles,
-      };
-    } catch (error) {
-      return {
-        role: "user",
-        roles: [],
-      };
-    }
   }
 }

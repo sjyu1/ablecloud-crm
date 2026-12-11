@@ -66,24 +66,25 @@ export function UserTable({ users, isLoading, error, pagination, onPageChange })
               <th>이름</th>
               <th>권한</th>
               <th>회사</th>
+              <th>계정 상태</th>
             </tr>
           </thead>
           <tbody>
             {isLoading ? (
               <tr>
-                <td className="table-feedback" colSpan={6}>
+                <td className="table-feedback" colSpan={7}>
                   사용자 데이터를 불러오는 중입니다.
                 </td>
               </tr>
             ) : error ? (
               <tr>
-                <td className="table-feedback table-feedback-error" colSpan={6}>
+                <td className="table-feedback table-feedback-error" colSpan={7}>
                   {error}
                 </td>
               </tr>
             ) : users.length === 0 ? (
               <tr>
-                <td className="table-feedback" colSpan={6}>
+                <td className="table-feedback" colSpan={7}>
                   조회된 사용자가 없습니다.
                 </td>
               </tr>
@@ -108,6 +109,13 @@ export function UserTable({ users, isLoading, error, pagination, onPageChange })
                   <td className="cell-user-name">{user.name}</td>
                   <td className="cell-user-role">{user.role}</td>
                   <td className="cell-user-company">{user.company}</td>
+                  <td>
+                    {typeof user.accountLocked === "boolean" ? (
+                      <span className={`status-pill ${user.accountLocked ? "status-pill-inactive" : "status-pill-active"}`}>
+                        {user.accountLocked ? "잠금" : "정상"}
+                      </span>
+                    ) : "-"}
+                  </td>
                 </tr>
               ))
             )}
